@@ -1,0 +1,69 @@
+# yanzhen-mcp
+
+An MCP server for the Yanzhen verification API ([yanzhen.dev](https://yanzhen.dev)):
+any MCP-capable agent can call the email / phone / IP verification endpoints
+directly instead of hand-rolling HTTP requests.
+
+Source-available wrapper around a hosted API. The server itself is MIT-licensed;
+the verification API is a separate hosted service (free API key available at
+https://yanzhen.dev).
+
+## Tools (1:1 with the production API)
+
+| MCP tool | API | Input | Billing |
+|---|---|---|---|
+| `verify_email` | `POST /v1/verify/email` | `{"email": "..."}` | Conclusive verdict 1 credit, unknown 0 |
+| `verify_phone` | `POST /v1/verify/phone` | `{"phone": "..."}` | Same |
+| `verify_ip` | `POST /v1/verify/ip` | `{"ip": "..."}` | Same |
+
+Responses are the API's raw JSON: `status` (valid / valid_format / invalid /
+risky / unknown), `reason`, `cost`, `credits_remaining`, etc. When evidence is
+insufficient the API returns `unknown` and charges 0 credits; the server passes
+responses through unchanged and never fabricates a verdict.
+
+## Configuration
+
+Environment variables:
+
+- `YANZHEN_API_KEY` (required): your Yanzhen API key, sent as the `X-API-Key`
+  header. Never hard-coded or logged. Get a free key at https://yanzhen.dev.
+- `YANZHEN_API_BASE` (optional): default `https://api.yanzhen.dev`.
+- `YANZHEN_TIMEOUT` (optional): default 30 seconds.
+
+Client configuration example (stdio):
+
+```json
+{
+  "mcpServers": {
+    "yanzhen": {
+      "command": "python3",
+      "args": ["/path/to/yanzhen-mcp/server.py"],
+      "env": { "YANZHEN_API_KEY": "yz_your_key_here" }
+    }
+  }
+}
+```
+
+Requirements: Python 3.10+, no third-party dependencies (standard library only).
+
+## Sandbox test inputs (no charge, no probing)
+
+With your own key, the API short-circuits these inputs to fixed results
+(`sandbox: true`, `cost: 0`):
+
+- Email: `valid@ / invalid@ / unknown@ / disposable@ / catchall@demo.yanzhen.dev`
+  (plus `quota402@demo.yanzhen.dev`, which simulates an insufficient-balance 402)
+- Phone: `19900000001` (valid_format) / `19900000002` (invalid) / `19900000003` (unknown)
+- IP: `203.0.113.10` (datacenter) / `203.0.113.11` (tor_exit) / `203.0.113.12` (unknown)
+
+## Notes
+
+- The phone endpoint checks format, number segment and original carrier only;
+  it does not check live network status, and the current carrier after number
+  porting is returned as unknown.
+- Queries are not stored by this server; it only forwards the API response to
+  the caller.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
