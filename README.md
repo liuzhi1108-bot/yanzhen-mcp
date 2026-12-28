@@ -46,6 +46,15 @@ Client configuration example (stdio):
 
 Requirements: Python 3.10+, no third-party dependencies (standard library only).
 
+## Credits and buying
+
+- A free API key from [yanzhen.dev](https://yanzhen.dev) includes **200 credits**.
+- Each conclusive verdict costs **1 credit**; `unknown` results cost **0**.
+- **Starter pack: ¥49 for 1,000 credits, never expires.** Subscription plans
+  (Starter / Growth / Pro) are listed at yanzhen.dev.
+- To buy: follow the purchase instructions on yanzhen.dev — payment is taken
+  via WeChat and the credits are activated the same day.
+
 ## Sandbox test inputs (no charge, no probing)
 
 With your own key, the API short-circuits these inputs to fixed results
