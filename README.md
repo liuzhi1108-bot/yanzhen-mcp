@@ -8,6 +8,11 @@ Source-available wrapper around a hosted API. The server itself is MIT-licensed;
 the verification API is a separate hosted service (free API key available at
 https://yanzhen.dev).
 
+**Version 0.2.0** — rebuilt on the official Python MCP SDK, speaking MCP
+protocol **2026-07-28** (stateless core + `server/discover`, with a dual-era
+fallback for legacy `initialize` clients), and shipping a batch-verification
+playbook via **Skills over MCP (SEP-2640)**.
+
 ## Tools (1:1 with the production API)
 
 | MCP tool | API | Input | Billing |
@@ -20,6 +25,21 @@ Responses are the API's raw JSON: `status` (valid / valid_format / invalid /
 risky / unknown), `reason`, `cost`, `credits_remaining`, etc. When evidence is
 insufficient the API returns `unknown` and charges 0 credits; the server passes
 responses through unchanged and never fabricates a verdict.
+
+## Skills over MCP (SEP-2640)
+
+The server ships an operations manual as a skill, served through the official
+SDK's Skills extension (`io.modelcontextprotocol/skills`):
+
+- `skills/list` / `skills/get`: enumerate and fetch the skill manifest
+  (with byte size and `sha256` digest).
+- `resources/read`: fetch the manual text itself.
+- Skill: `yanzhen-batch-verify` —
+  `skill://yanzhen-batch-verify/SKILL.md` (source:
+  [`skills/yanzhen-batch-verify/SKILL.md`](skills/yanzhen-batch-verify/SKILL.md)).
+  It covers local dedupe/normalisation before batch runs, how to use the
+  zero-cost `unknown` rule, the sandbox test inputs, credit-saving rules and
+  the endpoints' capability boundaries.
 
 ## Configuration
 
@@ -36,7 +56,7 @@ Client configuration example (stdio):
 {
   "mcpServers": {
     "yanzhen": {
-      "command": "python3",
+      "command": "/path/to/.venv/bin/python",
       "args": ["/path/to/yanzhen-mcp/server.py"],
       "env": { "YANZHEN_API_KEY": "yz_your_key_here" }
     }
@@ -44,7 +64,9 @@ Client configuration example (stdio):
 }
 ```
 
-Requirements: Python 3.10+, no third-party dependencies (standard library only).
+Requirements: Python 3.10+ and the pinned dependencies in
+[`requirements.txt`](requirements.txt) (official MCP SDK `mcp==2.4.1`) —
+install with `pip install -r requirements.txt`, ideally in a virtualenv.
 
 ## Credits and buying
 

@@ -9,30 +9,41 @@ Tools (1:1 with the production API, server_v3):
 Auth: the API key is read from the YANZHEN_API_KEY environment variable and
 sent as the X-API-Key header. It is never hard-coded or logged.
 Base URL: YANZHEN_API_BASE (default https://api.yanzhen.dev).
+Timeout:  YANZHEN_TIMEOUT  (default 30 seconds).
 
 Billing (per production rules): a conclusive verdict costs 1 credit;
 "unknown" costs 0. Sandbox inputs (e.g. valid@demo.yanzhen.dev,
 19900000001, 203.0.113.10) are short-circuited by the API itself:
 fixed result, cost 0, response carries sandbox:true.
 
-Transport: stdio, newline-delimited JSON-RPC 2.0 (MCP). Stdlib only —
-no third-party dependencies. Python 3.10+.
+Protocol: MCP 2026-07-28 (stateless per-request core + server/discover, with
+dual-era fallback for legacy initialize clients) via the official Python MCP
+SDK (`mcp`), plus Skills over MCP (SEP-2640: `skills/list`, `skills/get`,
+`resources/read`, `resources/directory/read`).
+Transport: stdio.
 """
+
+from __future__ import annotations
 
 import json
 import os
-import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
+from typing import Any
 
-API_BASE = os.environ.get("YANZHEN_API_BASE", "https://api.yanzhen.dev").rstrip("/")
-API_KEY = os.environ.get("YANZHEN_API_KEY", "")
-TIMEOUT = float(os.environ.get("YANZHEN_TIMEOUT", "30"))
+import anyio
+import mcp_types as types
+from mcp.extensions.skills.server import Skills
+from mcp.server import Server, ServerRequestContext, apply_extensions
+from mcp.server.stdio import stdio_server
 
-SERVER_INFO = {"name": "yanzhen-mcp", "version": "0.1.0"}
-PROTOCOL_VERSION = "2024-11-05"
+SERVER_NAME = "yanzhen-mcp"
+SERVER_VERSION = "0.2.0"
+SKILLS_DIR = Path(__file__).resolve().parent / "skills"
 
-TOOLS = [
+# Source-of-truth tool definitions (identical to v0.1.0 — do not alter wording or schemas).
+TOOLS: list[dict[str, Any]] = [
     {
         "name": "verify_email",
         "description": (
@@ -90,28 +101,43 @@ TOOLS = [
     },
 ]
 
-ENDPOINTS = {
+TOOL_MODELS: list[types.Tool] = [types.Tool.model_validate(tool) for tool in TOOLS]
+TOOL_SCHEMAS: dict[str, dict[str, Any]] = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
+
+ENDPOINTS: dict[str, tuple[str, str]] = {
     "verify_email": ("/v1/verify/email", "email"),
     "verify_phone": ("/v1/verify/phone", "phone"),
     "verify_ip": ("/v1/verify/ip", "ip"),
 }
 
 
-def call_api(tool_name, value):
-    """Call the production API. Returns (http_status, parsed_json_or_text)."""
+def _api_base() -> str:
+    return os.environ.get("YANZHEN_API_BASE", "https://api.yanzhen.dev").rstrip("/")
+
+
+def _api_key() -> str:
+    return os.environ.get("YANZHEN_API_KEY", "")
+
+
+def _timeout() -> float:
+    return float(os.environ.get("YANZHEN_TIMEOUT", "30"))
+
+
+def call_api(tool_name: str, value: str) -> tuple[int, Any]:
+    """Call the Yanzhen API. Returns (http_status, parsed_json_or_text)."""
     path, field = ENDPOINTS[tool_name]
     req = urllib.request.Request(
-        API_BASE + path,
+        _api_base() + path,
         data=json.dumps({field: value}).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "X-API-Key": API_KEY,
-            "User-Agent": "yanzhen-mcp/0.1.0",
+            "X-API-Key": _api_key(),
+            "User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}",
         },
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=_timeout()) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", "replace")
@@ -121,87 +147,87 @@ def call_api(tool_name, value):
             return e.code, {"error": "http_error", "detail": raw[:500]}
 
 
-def tool_result(tool_name, args):
-    """Execute one tool call; return an MCP CallToolResult dict."""
-    if not API_KEY:
-        return {
-            "content": [{"type": "text", "text": json.dumps(
-                {"error": "missing_api_key",
-                 "detail": "Set the YANZHEN_API_KEY environment variable."})}],
-            "isError": True,
-        }
+def _text_result(payload: Any, *, is_error: bool, indent: int | None = None) -> types.CallToolResult:
+    return types.CallToolResult(
+        content=[
+            types.TextContent(
+                type="text",
+                text=json.dumps(payload, ensure_ascii=False, indent=indent),
+            )
+        ],
+        is_error=is_error,
+    )
+
+
+def execute_tool(tool_name: str, args: dict[str, Any] | None) -> types.CallToolResult:
+    """Execute one tool call; return an MCP CallToolResult."""
+    if tool_name not in ENDPOINTS:
+        return _text_result({"error": "unknown_tool", "tool": tool_name}, is_error=True)
+
+    if not _api_key():
+        return _text_result(
+            {
+                "error": "missing_api_key",
+                "detail": "Set the YANZHEN_API_KEY environment variable.",
+            },
+            is_error=True,
+        )
+
     _, field = ENDPOINTS[tool_name]
     value = (args or {}).get(field)
     if not value or not isinstance(value, str):
-        return {
-            "content": [{"type": "text", "text": json.dumps(
-                {"error": f"missing_field:{field}"})}],
-            "isError": True,
-        }
+        return _text_result({"error": f"missing_field:{field}"}, is_error=True)
+
     try:
         status, body = call_api(tool_name, value)
     except Exception as e:  # network failure etc. — surface, never fake a verdict
-        return {
-            "content": [{"type": "text", "text": json.dumps(
-                {"error": "api_unreachable", "detail": str(e)[:300]})}],
-            "isError": True,
-        }
-    is_error = status >= 400
-    return {
-        "content": [{"type": "text", "text": json.dumps(
-            body, ensure_ascii=False, indent=2)}],
-        "isError": is_error,
-    }
+        return _text_result(
+            {"error": "api_unreachable", "detail": str(e)[:300]},
+            is_error=True,
+        )
+
+    return _text_result(body, is_error=status >= 400, indent=2)
 
 
-def handle(msg):
-    """Handle one JSON-RPC message; return response dict or None (notification)."""
-    method = msg.get("method", "")
-    msg_id = msg.get("id")
-    if method == "initialize":
-        params = msg.get("params") or {}
-        version = params.get("protocolVersion") or PROTOCOL_VERSION
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {
-            "protocolVersion": version,
-            "capabilities": {"tools": {}},
-            "serverInfo": SERVER_INFO,
-        }}
-    if method in ("notifications/initialized", "notifications/cancelled"):
-        return None
-    if method == "ping":
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
-    if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
-    if method == "tools/call":
-        params = msg.get("params") or {}
-        name = params.get("name")
-        if name not in ENDPOINTS:
-            return {"jsonrpc": "2.0", "id": msg_id, "result": {
-                "content": [{"type": "text", "text": json.dumps(
-                    {"error": "unknown_tool", "tool": name})}],
-                "isError": True,
-            }}
-        return {"jsonrpc": "2.0", "id": msg_id,
-                "result": tool_result(name, params.get("arguments"))}
-    if msg_id is None:
-        return None
-    return {"jsonrpc": "2.0", "id": msg_id,
-            "error": {"code": -32601, "message": f"method not found: {method}"}}
+async def handle_list_tools(
+    ctx: ServerRequestContext[Any],
+    params: types.PaginatedRequestParams | None,
+) -> types.ListToolsResult:
+    return types.ListToolsResult(tools=TOOL_MODELS)
 
 
-def main():
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        resp = handle(msg)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+async def handle_call_tool(
+    ctx: ServerRequestContext[Any],
+    params: types.CallToolRequestParams,
+) -> types.CallToolResult:
+    return await anyio.to_thread.run_sync(execute_tool, params.name, params.arguments)
+
+
+def create_server() -> Server[Any]:
+    """Create and configure the yanzhen-mcp server (MCP 2026-07-28 + SEP-2640 Skills)."""
+    server = Server(
+        SERVER_NAME,
+        version=SERVER_VERSION,
+        get_tool_input_schema=TOOL_SCHEMAS.get,
+        on_list_tools=handle_list_tools,
+        on_call_tool=handle_call_tool,
+    )
+    apply_extensions(server, [Skills(SKILLS_DIR)])
+    return server
+
+
+async def serve_stdio() -> None:
+    server = create_server()
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(
+            read_stream,
+            write_stream,
+            server.create_initialization_options(),
+        )
+
+
+def main() -> None:
+    anyio.run(serve_stdio)
 
 
 if __name__ == "__main__":
